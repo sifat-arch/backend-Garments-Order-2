@@ -5,18 +5,37 @@ const { log } = require("node:console");
 const { userInfo } = require("node:os");
 require("dotenv").config();
 const stripe = require("stripe")(process.env.STRIPE_SECRET);
+const { v4: uuidv4 } = require("uuid");
+const cloudinary = require("cloudinary");
 
 const app = express();
 const PORT = 3000;
 
 const admin = require("firebase-admin");
+const multer = require("multer");
+const fs = require("fs");
+const path = require("path");
+
+// malter comfig
+const uploadDir = path.join(process.cwd(), "uploads");
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, uploadDir),
+  filename: (req, file, cb) => cb(null, `${uuidv4()}-${file.originalname}`),
+});
+const upload = multer({ storage });
+// cloudery config
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDNINARI_API_KEY,
+  api_secret: process.env.CLOUDNINARI_API_SECRET,
+});
 
 //const serviceAccount = require("./firebas-admin-sdk.json");
 
 // const serviceAccount = require("./firebase-admin-key.json");
 
 const decoded = Buffer.from(process.env.FB_SERVICE_KEY, "base64").toString(
-  "utf8"
+  "utf8",
 );
 const serviceAccount = JSON.parse(decoded);
 
@@ -70,16 +89,30 @@ async function run() {
     const dahboardCardCollection = db.collection("dashboardCards");
     const userTableCollection = db.collection("userTable");
     const chartDataCollection = db.collection("chartData");
+    const wishlistCollection = db.collection("wishlist");
+    const reviewsCollection = db.collection("reviews");
+    const trackingsCollections = db.collection("trackings");
 
     // users apis
-    app.post("/users", verifyFBToken, async (req, res) => {
+    app.post("/users", async (req, res) => {
       const { name, email, photoURL, role } = req.body;
       const timeStamp = new Date();
+
+      // if usre already exist
+      const existingUser = await usersCollection.findOne({ email });
+      if (existingUser) {
+        //  user is already exist.
+        return res
+          .status(200)
+          .send({ message: "User already exists", user: existingUser });
+        ret;
+      }
 
       let userData = {
         name,
         email,
         photoURL,
+        role,
         createdAt: timeStamp,
         updatedAt: timeStamp,
       };
@@ -107,7 +140,7 @@ async function run() {
         };
         const result = await usersCollection.updateOne(query, updateDoc);
         res.send(result);
-      }
+      },
     );
     app.patch("/users/approveRole/:id", async (req, res) => {
       const id = req.params.id;
@@ -166,7 +199,7 @@ async function run() {
         const user = await usersCollection.findOne(query);
 
         res.send({ role: user?.role || "user" });
-      }
+      },
     );
 
     app.get("/userFilter", async (req, res) => {
@@ -258,11 +291,53 @@ async function run() {
       res.send(result);
     });
 
-    app.post("/products", async (req, res) => {
-      const productInfo = req.body;
+    app.post("/products", upload.array("myfiles", 10), async (req, res) => {
+      // const productInfo = req.body;
 
-      const result = await productCollection.insertOne(productInfo);
-      res.send(result);
+      // const result = await productCollection.insertOne(productInfo);
+      // res.send(result);
+
+      try {
+        const files = req.files;
+        const imageUrls = [];
+
+        for (const file of files) {
+          const result = await cloudinary.uploader.upload(file.path);
+          imageUrls.push(result.secure_url);
+        }
+
+        // product object
+        const product = {
+          productTitle: req.body.title,
+          managersEmail: req.body.managersEmail,
+          userName: req.body.userName,
+          description: req.body.description,
+          category: req.body.category,
+          price: Number(req.body.price),
+          availableQuantity: Number(req.body.availableQuantity),
+          minimumOrderQuantity: Number(req.body.minimumOrderQuantity),
+          paymentOptions: req.body.paymentOptions,
+          showOnHome: req.body.showOnHome === "true",
+          image: imageUrls, // cloudinary urls array
+          createdAt: new Date(),
+        };
+
+        const result = await productCollection.insertOne(product);
+
+        // local file delete
+        for (const file of files) {
+          fs.unlink(file.path, (err) => {
+            if (err) console.error("File delete error:", err);
+          });
+        }
+
+        res.send({
+          insertedId: result.insertedId,
+          images: imageUrls,
+        });
+      } catch (error) {
+        res.status(500).send({ message: "Upload failed" });
+      }
     });
     app.patch("/products/:id", verifyFBToken, async (req, res) => {
       const id = req.params.id;
@@ -560,7 +635,7 @@ async function run() {
         // 3. (Optional) Update product collection
         await productCollection.updateOne(
           { _id: new ObjectId(productId) },
-          { $set: { paymentStatus: "paid" } }
+          { $set: { paymentStatus: "paid" } },
         );
 
         res.send({
@@ -626,9 +701,77 @@ async function run() {
       }
     });
 
+    // wishlist realted apis
+
+    // add wishlist
+    app.post("/wishlist", async (req, res) => {
+      const { userEmail, productId, addedAt, productTitle, image, price } =
+        req.body;
+
+      const exists = await wishlistCollection.findOne({
+        userEmail,
+        productId,
+      });
+
+      if (exists) {
+        return res.send({ message: "Already exists" });
+      }
+
+      const result = await wishlistCollection.insertOne({
+        userEmail,
+        productId,
+        addedAt,
+        image,
+        price,
+      });
+
+      res.send(result);
+    });
+
+    // removeWishList
+    app.delete("/wishlist", async (req, res) => {
+      const { userEmail, productId } = req.body;
+      console.log("dddddddd", userEmail, productId);
+      const result = await wishlistCollection.deleteOne({
+        userEmail,
+        productId,
+      });
+      res.send(result);
+    });
+
+    app.get("/wishlist", async (req, res) => {
+      const { email } = req.query;
+
+      if (!email) {
+        return res.status(400).json({ error: "Email is required" });
+      }
+
+      const result = await wishlistCollection
+        .find({ userEmail: email })
+        .toArray();
+      res.send(result);
+    });
+    // review related apis
+
+    app.post("/reviews", async (req, res) => {
+      const reviewData = req.body;
+
+      const result = await reviewsCollection.insertOne(reviewData);
+
+      res.send(result);
+    });
+
+    app.get("/reviews/:id", async (req, res) => {
+      const productId = req.params.id;
+      console.log("reivew product id", productId);
+      const reviews = await reviewsCollection.find({ productId }).toArray();
+
+      res.send(reviews);
+    });
+
     await client.db("admin").command({ ping: 1 });
     console.log(
-      "Pinged your deployment. You successfully connected to MongoDB!"
+      "Pinged your deployment. You successfully connected to MongoDB!",
     );
   } finally {
     // Optionally close connection later
